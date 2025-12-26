@@ -40,7 +40,8 @@ float remainingAh = 0;
 uint8_t soc = 0;
 float temps[4] = {0};
 uint8_t cellCount = 0;
-float cellVoltages[16] = {0};  
+float cellVoltages[16] = {0};
+unsigned long lastNotifyTime = 0;
 
 static void notifyCallback(NimBLERemoteCharacteristic* pChar,
                            uint8_t* pData, size_t length, bool isNotify) {
@@ -52,6 +53,7 @@ static void notifyCallback(NimBLERemoteCharacteristic* pChar,
     else if (cmd == 0x04) parseCells(notifyData);
     else if (cmd == 0x05) parseHw(notifyData);
     notifyData.clear();
+    lastNotifyTime = millis();
   }
   else {
     Serial.println("Waiting for more data...");
@@ -172,11 +174,12 @@ void sendToServer() {
 
   int httpCode = http.POST(json);
   if (httpCode > 0) {
-    Serial.printf("Datos enviados, c�digo: %d\n", httpCode);
+    Serial.printf("Datos enviados: %d\n", httpCode);
   } else {
     Serial.println("Error enviando POST");
   }
   http.end();
+  serverLastSend = millis();
 }
 
 bool connectToBMS() {
@@ -221,11 +224,11 @@ void setup() {
 }
 
 void loop() {
-  if (!connected) {
-    delay(5000);
-    connectToBMS();
-    return;
-  }
+  //restart esp if timeout
+  if milis() - lastNotifyTime > 5000 {
+      Serial.println("No data received for 5 seconds, restarting...");
+      ESP.restart();
+    }
 
   if (pWriteChar) {
     pWriteChar->writeValue((uint8_t*)CMD_BASIC, sizeof(CMD_BASIC));
