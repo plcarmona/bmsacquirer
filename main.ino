@@ -1,125 +1,202 @@
-// main.ino - JBD BMS Direct Connect (Fixed for ESP32 Arduino Core 3.x)
+// main.ino - JBD BMS Reader using NimBLE (Lower Power Consumption)
 
 #include <Arduino.h>
-#include <BLEDevice.h>
-#include <BLEUtils.h>
-#include <BLEClient.h>
+#include <NimBLEDevice.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+
+// === Configuraci�n WiFi ===
+const char* ssid     = "MiniAlges";
+const char* password = "algesalges";
+
+// == Server
+const char* serverUrl = "http://192.168.0.164:8000/api/log_bms"; // Cambia por tu IP o dominio
+
 
 // JBD UUIDs
-static BLEUUID serviceUUID("0000ff00-0000-1000-8000-00805f9b34fb");
-static BLEUUID charWriteUUID("0000ff02-0000-1000-8000-00805f9b34fb");
-static BLEUUID charNotifyUUID("0000ff01-0000-1000-8000-00805f9b34fb");
+static const char* SERVICE_UUID    = "0000ff00-0000-1000-8000-00805f9b34fb";
+static const char* CHAR_WRITE_UUID = "0000ff02-0000-1000-8000-00805f9b34fb";
+static const char* CHAR_NOTIFY_UUID= "0000ff01-0000-1000-8000-00805f9b34fb";
 
-// Commands (const is fine)
+// Commands
 static const uint8_t CMD_BASIC[] = {0xDD, 0xA5, 0x03, 0x00, 0xFF, 0xFD, 0x77};
 static const uint8_t CMD_CELLS[] = {0xDD, 0xA5, 0x04, 0x00, 0xFF, 0xFC, 0x77};
 static const uint8_t CMD_HW[]    = {0xDD, 0xA5, 0x05, 0x00, 0xFF, 0xFB, 0x77};
 
-// Your BMS MAC: a5:c2:37:56:e9:36
+// BMS MAC: a5:c2:37:56:e9:36 
 static uint8_t JBD_BMS_ADDR[6] = {0xA5, 0xC2, 0x37, 0x56, 0xE9, 0x36};
 
-static BLERemoteCharacteristic* pWriteChar = nullptr;
-static BLERemoteCharacteristic* pNotifyChar = nullptr;
-static BLEClient* pClient = nullptr;
+
+static NimBLERemoteCharacteristic* pWriteChar = nullptr;
+static NimBLERemoteCharacteristic* pNotifyChar = nullptr;
+static NimBLEClient* pClient = nullptr;
 static bool connected = false;
-static std::string notifyData;
+static std::vector<uint8_t> notifyData;
 
-static void notifyCallback(BLERemoteCharacteristic* pChar,
+// Variables globales para datos (para logging)
+float packVoltage = 0;
+float packCurrent = 0;
+float remainingAh = 0;
+uint8_t soc = 0;
+float temps[4] = {0};
+uint8_t cellCount = 0;
+float cellVoltages[16] = {0};  
+
+static void notifyCallback(NimBLERemoteCharacteristic* pChar,
                            uint8_t* pData, size_t length, bool isNotify) {
-  notifyData.append((char*)pData, length);
+  notifyData.insert(notifyData.end(), pData, pData + length);
 
-  if (!notifyData.empty() && notifyData.back() == 0x77) {  // Packet complete
-    uint8_t cmd = (uint8_t)notifyData[1];
+  if (!notifyData.empty() && notifyData.back() == 0x77) {
+    uint8_t cmd = notifyData[1];
     if (cmd == 0x03) parseBasic(notifyData);
     else if (cmd == 0x04) parseCells(notifyData);
     else if (cmd == 0x05) parseHw(notifyData);
     notifyData.clear();
   }
+  else {
+    Serial.println("Waiting for more data...");
+  }  
+  
 }
+void parseBasic(const std::vector<uint8_t>& data) {
+  if (data.size() < 33 || data[0] != 0xDD || data[1] != 0x03) return;
 
-void parseBasic(const std::string& data) {
-  if (data.length() < 33 || (uint8_t)data[0] != 0xDD || (uint8_t)data[1] != 0x03) {
-    return;
-  }
+  uint16_t voltage = (data[4] << 8) | data[5];
+  int16_t current  = (data[6] << 8) | data[7];
+  uint16_t remain  = (data[8] << 8) | data[9];
+  uint8_t rsoc     = data[23];
+  uint8_t ntc_cnt  = data[26];
 
-  uint16_t voltage = ((uint8_t)data[4] << 8) | (uint8_t)data[5];
-  int16_t current  = ((uint8_t)data[6] << 8) | (uint8_t)data[7];
-  uint16_t remain  = ((uint8_t)data[8] << 8) | (uint8_t)data[9];
-  uint8_t rsoc     = (uint8_t)data[23];
-  uint8_t ntc_cnt  = (uint8_t)data[26];
+  // === GUARDAR EN VARIABLES GLOBALES ===
+  packVoltage = voltage / 100.0f;
+  packCurrent = current / 100.0f;
+  remainingAh = remain / 100.0f;
+  soc = rsoc;
 
-  Serial.println("=== Basic Info ===");
-  Serial.printf("Pack Voltage:     %.2f V\n", voltage / 100.0f);
-  Serial.printf("Current:          %.2f A %s\n", abs(current / 100.0f),
-                current >= 0 ? "(charging)" : "(discharging)");
-  Serial.printf("Remaining Cap.:   %.2f Ah\n", remain / 100.0f);
-  Serial.printf("SoC:              %d%%\n", rsoc);
+  // Limpiar temps previos
+  for (int i = 0; i < 4; i++) temps[i] = 0.0;
 
   for (uint8_t i = 0; i < ntc_cnt && i < 4; i++) {
-    uint16_t raw = ((uint8_t)data[27 + 2*i] << 8) | (uint8_t)data[27 + 2*i + 1];
-    Serial.printf("Temp %d:           %.1f °C\n", i + 1, (raw - 2731) / 10.0f);
+    uint16_t raw = (data[27 + 2*i] << 8) | data[27 + 2*i + 1];
+    temps[i] = (raw - 2731) / 10.0f;
+  }
+
+  Serial.println("=== Basic Info ===");
+  Serial.printf("Pack Voltage:     %.2f V\n", packVoltage);
+  Serial.printf("Current:          %.2f A %s\n", abs(packCurrent),
+                packCurrent >= 0 ? "(charging)" : "(discharging)");
+  Serial.printf("Remaining Cap.:   %.2f Ah\n", remainingAh);
+  Serial.printf("SoC:              %d%%\n", soc);
+
+  for (uint8_t i = 0; i < ntc_cnt && i < 4; i++) {
+    Serial.printf("Temp %d:           %.1f �C\n", i + 1, temps[i]);
   }
   Serial.println();
 }
-void parseCells(const std::string& data) {
-  if (data.length() < 10 || (uint8_t)data[0] != 0xDD || (uint8_t)data[1] != 0x04) {
-    Serial.println("Invalid cell voltage packet");
-    return;
+
+void parseCells(const std::vector<uint8_t>& data) {
+  if (data.size() < 10 || data[0] != 0xDD || data[1] != 0x04) return;
+
+  uint8_t payload_len = data[3];
+  cellCount = payload_len / 2;
+
+  // === GUARDAR VOLTAJES DE CELDAS EN ARRAY GLOBAL ===
+  for (uint8_t i = 0; i < cellCount && i < 16; i++) {
+    uint16_t mv = (data[4 + 2*i] << 8) | data[4 + 2*i + 1];
+    cellVoltages[i] = mv / 1000.0f;
   }
 
-  uint8_t payload_len = (uint8_t)data[3];
-  uint8_t cell_count = payload_len / 2;  // Each cell = 2 bytes
-
-  if (payload_len % 2 != 0 || payload_len > 32) {  // Sanity check (max ~16 cells)
-    Serial.println("Invalid payload length for cells");
-    return;
-  }
-
-  Serial.printf("Cell Voltages (%d cells): ", cell_count);
-  for (uint8_t i = 0; i < cell_count; i++) {
-    uint16_t mv = ((uint8_t)data[4 + 2*i] << 8) | (uint8_t)data[4 + 2*i + 1];
-    Serial.printf("%.3fV ", mv / 1000.0f);
+  Serial.printf("Cell Voltages (%d cells): ", cellCount);
+  for (uint8_t i = 0; i < cellCount; i++) {
+    Serial.printf("%.3fV ", cellVoltages[i]);
   }
   Serial.println("\n==================");
+
+  sendToServer();
 }
 
-void parseHw(const std::string& data) {
-  if (data.length() < 20) return;
-  Serial.println("=== Hardware Info ===");
-  // Note: The actual format for command 0x05 is usually just a string (device name)
-  // Your version tried to parse version/date — but most JBD BMS return a simple string.
-  std::string name = data.substr(4, data[3]);
-  Serial.printf("Device Name: %s\n", name.c_str());
-  Serial.println("=====================");
+void connectWiFi() {
+  Serial.print("Conectando a WiFi ");
+  Serial.print(ssid);
+  WiFi.begin(ssid, password);
+  int attempts = 0;
+  while (WiFi.status() != WL_CONNECTED && attempts < 20) {
+    delay(500);
+    Serial.print(".");
+    attempts++;
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWiFi conectado!");
+    Serial.print("IP: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("\nNo se pudo conectar a WiFi");
+  }
+}
+void parseHw(const std::vector<uint8_t>& data) {
+  if (data.size() < 10 || data[0] != 0xDD || data[1] != 0x05) return;
+  std::string name(data.begin() + 4, data.begin() + 4 + data[3]);
+  Serial.printf("Device Name: %s\n==================\n", name.c_str());
+}
+
+void sendToServer() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi no conectado");
+    return;
+  }
+
+  HTTPClient http;
+  http.begin(serverUrl);
+  http.addHeader("Content-Type", "application/json");
+
+  // Construye JSON manualmente (ESP32 no tiene JSON lib por defecto, usa ArduinoJson si instalas)
+  String json = "{";
+  json += "\"pack_voltage\":" + String(packVoltage, 2) + ",";
+  json += "\"pack_current\":" + String(packCurrent, 2) + ",";
+  json += "\"remaining_capacity\":" + String(remainingAh, 2) + ",";
+  json += "\"soc\":" + String(soc) + ",";
+  json += "\"temperatures\":[";
+  for (int i = 0; i < 4; i++) {
+    if (i > 0) json += ",";
+    json += String(temps[i], 1);
+  }
+  json += "],";
+  json += "\"cell_voltages\":[";
+  for (uint8_t i = 0; i < cellCount; i++) {
+    if (i > 0) json += ",";
+    json += String(cellVoltages[i], 3);
+  }
+  json += "],";
+  json += "\"device_name\":\"JBD BMS\"";  // O usa el nombre real si lo tienes
+  json += "}";
+
+  int httpCode = http.POST(json);
+  if (httpCode > 0) {
+    Serial.printf("Datos enviados, c�digo: %d\n", httpCode);
+  } else {
+    Serial.println("Error enviando POST");
+  }
+  http.end();
 }
 
 bool connectToBMS() {
-  Serial.print("Connecting to JBD BMS ");
-  for (int i = 0; i < 6; i++) {
-    if (i > 0) Serial.print(":");
-    Serial.printf("%02X", JBD_BMS_ADDR[i]);
-  }
-  Serial.println("...");
+  Serial.println("Connecting to JBD BMS...");
 
-  pClient = BLEDevice::createClient();
+  pClient = NimBLEDevice::createClient();
+  NimBLEAddress address(JBD_BMS_ADDR, BLE_ADDR_PUBLIC);
 
-  BLEAddress address(JBD_BMS_ADDR);  // Correct constructor (non-const array)
   if (!pClient->connect(address)) {
-    Serial.println("Connection failed!");
+    Serial.println("Connection failed");
     return false;
   }
 
   Serial.println("Connected!");
 
-  BLERemoteService* pService = pClient->getService(serviceUUID);
-  if (!pService) {
-    Serial.println("Service not found");
-    pClient->disconnect();
-    return false;
-  }
+  NimBLERemoteService* pService = pClient->getService(SERVICE_UUID);
+  if (!pService) { Serial.println("Service not found"); pClient->disconnect(); return false; }
 
-  pWriteChar = pService->getCharacteristic(charWriteUUID);
-  pNotifyChar = pService->getCharacteristic(charNotifyUUID);
+  pWriteChar = pService->getCharacteristic(CHAR_WRITE_UUID);
+  pNotifyChar = pService->getCharacteristic(CHAR_NOTIFY_UUID);
 
   if (!pWriteChar || !pNotifyChar) {
     Serial.println("Characteristics not found");
@@ -128,7 +205,7 @@ bool connectToBMS() {
   }
 
   if (pNotifyChar->canNotify()) {
-    pNotifyChar->registerForNotify(notifyCallback);
+    pNotifyChar->subscribe(false,notifyCallback);
   }
 
   connected = true;
@@ -138,13 +215,9 @@ bool connectToBMS() {
 void setup() {
   Serial.begin(115200);
   while (!Serial);
-
-  Serial.println("\nJBD BMS Reader starting...");
-  BLEDevice::init("");
-
-  if (!connectToBMS()) {
-    Serial.println("Initial connection failed. Will retry in loop.");
-  }
+  connectWiFi();
+  NimBLEDevice::init("");
+  connectToBMS();
 }
 
 void loop() {
@@ -155,14 +228,11 @@ void loop() {
   }
 
   if (pWriteChar) {
-    // Fix: explicit cast to uint8_t*
     pWriteChar->writeValue((uint8_t*)CMD_BASIC, sizeof(CMD_BASIC));
-    delay(1000);
-
+    delay(250);
     pWriteChar->writeValue((uint8_t*)CMD_CELLS, sizeof(CMD_CELLS));
-    delay(1000);
-
+    delay(250);
     pWriteChar->writeValue((uint8_t*)CMD_HW, sizeof(CMD_HW));
-    delay(5000);
+    delay(500);
   }
 }
