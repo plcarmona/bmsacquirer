@@ -1,3 +1,4 @@
+
 // main.ino - JBD BMS Reader using NimBLE (Lower Power Consumption)
 
 #include <Arduino.h>
@@ -5,12 +6,14 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 
+
+
 // === Configuraci�n WiFi ===
-const char* ssid     = "MiniAlges";
-const char* password = "algesalges";
+const char* ssid     = "Mi";
+const char* password = "11223344";
 
 // == Server
-const char* serverUrl = "http://192.168.0.164:8000/api/log_bms"; // Cambia por tu IP o dominio
+const char* serverUrl = "http://10.251.42.69:8000/api/log_bms"; // Cambia por tu IP o dominio
 
 
 // JBD UUIDs
@@ -42,6 +45,7 @@ float temps[4] = {0};
 uint8_t cellCount = 0;
 float cellVoltages[16] = {0};
 unsigned long lastNotifyTime = 0;
+unsigned long serverLastSend = 0;
 
 static void notifyCallback(NimBLERemoteCharacteristic* pChar,
                            uint8_t* pData, size_t length, bool isNotify) {
@@ -104,6 +108,7 @@ void parseCells(const std::vector<uint8_t>& data) {
 
   // === GUARDAR VOLTAJES DE CELDAS EN ARRAY GLOBAL ===
   for (uint8_t i = 0; i < cellCount && i < 16; i++) {
+
     uint16_t mv = (data[4 + 2*i] << 8) | data[4 + 2*i + 1];
     cellVoltages[i] = mv / 1000.0f;
   }
@@ -112,9 +117,8 @@ void parseCells(const std::vector<uint8_t>& data) {
   for (uint8_t i = 0; i < cellCount; i++) {
     Serial.printf("%.3fV ", cellVoltages[i]);
   }
-  Serial.println("\n==================");
-
   sendToServer();
+  Serial.println("\n");
 }
 
 void connectWiFi() {
@@ -214,18 +218,36 @@ bool connectToBMS() {
   connected = true;
   return true;
 }
+void sendFakeRequest() {
+	if (WiFi.status() != WL_CONNECTED) {
+		Serial.println("WiFi no conectado");
+		return;
+	}
+
+	HTTPClient http;
+	http.begin("http://10.251.42.69:8000/api/log_bms");
+	http.addHeader("Content-Type", "application/json");
+  	int httpCode = http.POST("{\"test\":\"data\"}");
+	if (httpCode > 0) {
+	  		Serial.printf("Fake request sent: %d\n", httpCode);
+	} else {
+	  		Serial.println("Error sending fake POST");
+	}
+	http.end();
+}
 
 void setup() {
   Serial.begin(115200);
   while (!Serial);
   connectWiFi();
+  sendFakeRequest();
   NimBLEDevice::init("");
   connectToBMS();
+  Serial.println("SD initialized successfully!");
 }
 
-void loop() {
-  //restart esp if timeout
-  if milis() - lastNotifyTime > 5000 {
+void loop() { 
+  if (millis() - lastNotifyTime > 5000) {
       Serial.println("No data received for 5 seconds, restarting...");
       ESP.restart();
     }

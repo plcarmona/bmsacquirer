@@ -7,5 +7,6 @@ requires-python = ">=3.13"
 dependencies = [
     "fastapi>=0.127.1",
     "pydantic>=2.12.5",
+    "pyserial>=3.5",
     "uvicorn>=0.40.0",
 ]
